@@ -18,7 +18,7 @@ int bytes() { return sizeof(A) + sizeof(B); }
 
 struct Defaults {
   int value = 5, next = value + 1;
-  int small = value<6, large = value>(4);
+  int small = (value < 6), large = (value > 4);
   int width = bytes<char, short>();
   int values[2]{next, next + 1};
   Base nested{nullptr};
@@ -32,13 +32,32 @@ int init() { return ++calls; }
 struct Explicit : Base {
   int first = init(), second = first + 10;
   int later = getSecond();
+  int pair[2] = {first, second};
 
   Explicit(int first);
-  Explicit() : Base(nullptr), first(8) {}
+  Explicit() : Base{nullptr}, first{8}, pair{3, 4} {}
   int getSecond() { return second; }
 };
 
 Explicit::Explicit(int first) : Base(nullptr) { I(first); }
+
+struct Item {
+  int count = 42;
+  int* ptr{};
+};
+
+struct Group {
+  Item first;
+  Item others[2]{};
+};
+
+Item global;
+
+int order;
+struct Tracked {
+  int id = init();
+  ~Tracked() { order = order * 10 + id; }
+};
 
 int main() {
   Defaults a, b{};
@@ -59,6 +78,18 @@ int main() {
   I(e.first);
   I(e.later);
   I(calls);
+  I(d.pair[1]);
+  I(e.pair[1]);
+  Group group = {};
+  static Item local;
+  I(global.count + local.count);
+  I(group.first.count + group.others[1].count);
+  I(!group.others[0].ptr);
+  {
+    Tracked items[3];
+    I(items[2].id);
+  }
+  I(order);
   if (choose(nullptr) != 1 || typed(static_cast<void*>(nullptr)) != 3)
     return 1;
   putstr("overloads OK\n");

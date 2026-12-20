@@ -273,6 +273,7 @@ struct CStruct : StructDecl {
   bool isAbstract = false;
   bool hasUserCtor = false;
   bool hasMemberInit = false;
+  Expr* defaultInit = nullptr;
   bool hasVptr = false;
   bool ownsVptr = false;
   bool isTmplSpec = false;
@@ -4750,6 +4751,8 @@ struct CParser {
         i->sub.clear();
         i->e = nullptr;
         initList(t, i, true);
+      } else if (cxx && k() == T_RBRACE) {
+        i->e = zero(t, loc());
       } else {
         initOf(t, i);
         accept(T_COMMA);
@@ -5412,7 +5415,12 @@ struct CParser {
       v->section = lsp.section;
     if (sp.store != K_extern || init)
       x->tentative = true;
-    if (init) {
+    if (cxx && (sp.store != K_extern || init) && cxxHasDefaults(d.ty) && (!init || k(1) == T_LBRACE)) {
+      if (x->defined)
+        cError(d.loc, "redefinition of '%s'", S(d.name));
+      x->init = cxxStaticDefault(d.ty, d.loc);
+      x->defined = true;
+    } else if (init) {
       at++;
       if (x->defined)
         cError(d.loc, "redefinition of '%s'", S(d.name));
@@ -5473,7 +5481,9 @@ struct CParser {
       if (d.ty == sp.ty)
         e->rank = sp.rank;
       Expr* init = nullptr;
-      if (accept(T_ASSIGN)) {
+      if (cxx && cxxHasDefaults(d.ty) && (k() != T_ASSIGN || k(1) == T_LBRACE)) {
+        init = cxxStaticDefault(d.ty, d.loc);
+      } else if (accept(T_ASSIGN)) {
         init = constant(initializer(d.ty, d.loc));
         v->ty = e->ty = d.ty;
         v->mut = !d.cnst || d.ty->anyVol();
@@ -5535,7 +5545,7 @@ struct CParser {
         accept(T_ASSIGN);
         Vec<Expr*> args;
         cxxBraceArgs(args);
-        out.push(let(v, nullptr, d.loc));
+        out.push(let(v, !args.n && !cs->hasUserCtor ? zero(d.ty, d.loc) : nullptr, d.loc));
         cxxConstruct(cs, addrOf(nameOf(v, d.loc), types.ptr(cs->ty)), args, d.loc, out);
       } else if (accept(T_ASSIGN)) {
         if (k() == T_LBRACE) {
@@ -5564,6 +5574,13 @@ struct CParser {
         def->then_ = cxxDestruct(cs, addrOf(nameOf(v, d.loc), types.ptr(cs->ty)), d.loc, false);
         out.push(def);
       }
+      return;
+    }
+    if (cxx && d.ty->kind == Type::Array && cxxHasDefaults(d.ty)) {
+      needComplete(d.ty, d.loc);
+      bool braces = cxxEmptyBraces();
+      out.push(let(v, braces ? zero(d.ty, d.loc) : nullptr, d.loc));
+      cxxDefaultArray(nameOf(v, d.loc), out, d.loc);
       return;
     }
     Expr* init = nullptr;
@@ -7674,8 +7691,72 @@ struct CParser {
     Sym name = 0;
     bool isBase = false;
     Vec<Expr*> args;
+    Expr* arrayInit = nullptr;
     Loc loc;
   };
+  static bool cxxHasDefaults(Type* t) {
+    while (t->kind == Type::Array)
+      t = t->elem;
+    return t->kind == Type::Struct && ((CStruct*)t->sd)->hasMemberInit;
+  }
+  bool cxxEmptyBraces() {
+    if (!accept(T_ASSIGN) && k() != T_LBRACE)
+      return false;
+    expect(T_LBRACE);
+    expect(T_RBRACE);
+    return true;
+  }
+  Expr* cxxStaticDefault(Type* t, const Loc& l) {
+    cxxEmptyBraces();
+    if (t->kind == Type::Array || !((CStruct*)t->sd)->defaultInit)
+      cError(l, "static object requires a constant initializer");
+    return constant(((CStruct*)t->sd)->defaultInit);
+  }
+  void cxxArrayLoop(Expr* ptr, Expr* count, Vec<Stmt*>& out, const Loc& l, bool destroy = false) {
+    Type* elem = ptr->ty->elem;
+    CStruct* cs = (CStruct*)elem->sd;
+    if (destroy ? !cs->dtorFn : !cs->defCtor)
+      return;
+    Type* word = tuintptr();
+    Var* i = newVar(0, word, l);
+    out.push(let(i, destroy ? count : num(0, word, l), l));
+    Vec<Stmt*> body;
+    Expr* obj = addrOf(index(ptr, nameOf(i, l), l), types.ptr(elem));
+    if (destroy) {
+      body.push(store(nameOf(i, l), mkBin(T_MINUS, nameOf(i, l), num(1, word, l), word, l)));
+      body.push(cxxDestruct(cs, obj, l, false));
+    } else {
+      Vec<Expr*> none;
+      cxxConstruct(cs, obj, none, l, body);
+      body.push(store(nameOf(i, l), mkBin(T_PLUS, nameOf(i, l), num(1, word, l), word, l)));
+    }
+    Stmt* loop = mkS(SK::While, l);
+    loop->e = mkBin(destroy ? T_GT : T_LT, nameOf(i, l), destroy ? num(0, word, l) : count, types.tbool, l);
+    loop->then_ = mkS(SK::Block, l);
+    loop->then_->body = A.slice(body);
+    out.push(loop);
+  }
+  void cxxDefaultArray(Expr* array, Vec<Stmt*>& out, const Loc& l) {
+    Type* elem = array->ty;
+    u64 n = 1;
+    while (elem->kind == Type::Array) {
+      n *= elem->len;
+      elem = elem->elem;
+    }
+    Expr* ptr = retype(rv(array), types.ptr(elem));
+    Expr* count = num(n, tuintptr(), l);
+    cxxArrayLoop(ptr, count, out, l);
+    if (((CStruct*)elem->sd)->dtorFn) {
+      if (array->k != EK::Name)
+        cError(l, "array members with destructors are not supported yet");
+      Vec<Stmt*> cleanup;
+      cxxArrayLoop(ptr, count, cleanup, l, true);
+      Stmt* def = mkS(SK::Defer, l);
+      def->then_ = mkS(SK::Block, l);
+      def->then_->body = A.slice(cleanup);
+      out.push(def);
+    }
+  }
   void cxxBraceArgs(Vec<Expr*>& args) {
     expect(T_LBRACE);
     while (!accept(T_RBRACE)) {
@@ -7708,7 +7789,12 @@ struct CParser {
         expect(T_RBRACE);
       }
       out.push(store(fld, cxxBindRef(arg, t, mb.isConst, out, mb.loc, false)));
-    } else if (t->kind == Type::Struct && (((CStruct*)t->sd)->hasUserCtor || ((CStruct*)t->sd)->hasMemberInit)) {
+    } else if (t->kind == Type::Array && cxxHasDefaults(t)) {
+      expect(T_LBRACE);
+      expect(T_RBRACE);
+      out.push(store(fld, zero(t, mb.loc)));
+      cxxDefaultArray(fld, out, mb.loc);
+    } else if (t->kind == Type::Struct && (((CStruct*)t->sd)->hasUserCtor || ((CStruct*)t->sd)->defCtor)) {
       Vec<Expr*> args;
       if (k() == T_LBRACE)
         cxxBraceArgs(args);
@@ -7820,12 +7906,28 @@ struct CParser {
             at = skipAngleBrackets(at);
           if (cf->owner->cxxBase && mi.name == cf->owner->cxxBase->name)
             mi.isBase = true;
-          expect(T_LPAREN);
-          if (k() != T_RPAREN)
-            do {
-              mi.args.push(assignment());
-            } while (accept(T_COMMA));
-          expect(T_RPAREN);
+          if (k() == T_LBRACE) {
+            u64 off;
+            const Member_* member = mi.isBase ? nullptr : cxxFindField(cf->owner, mi.name, off);
+            if (member && member->ty->kind == Type::Array) {
+              Type* t = member->ty;
+              if (cxxHasDefaults(t)) {
+                cxxEmptyBraces();
+                mi.arrayInit = zero(t, mi.loc);
+              } else {
+                mi.arrayInit = initializer(t, mi.loc);
+              }
+            } else {
+              cxxBraceArgs(mi.args);
+            }
+          } else {
+            expect(T_LPAREN);
+            if (k() != T_RPAREN)
+              do {
+                mi.args.push(assignment());
+              } while (accept(T_COMMA));
+            expect(T_RPAREN);
+          }
           minits.push(std::move(mi));
         } while (accept(T_COMMA));
       }
@@ -7870,7 +7972,11 @@ struct CParser {
         Expr* fld = mb.isBit ? bitMember(self, mb, false, cf->loc)
                              : field(self, mb.isRef ? types.ptr(mb.ty->plain()) : mb.ty, mb.off, cf->loc);
         if (found) {
-          if (mb.isRef) {
+          if (found->arrayInit) {
+            prologue.push(store(fld, found->arrayInit));
+            if (cxxHasDefaults(mb.ty))
+              cxxDefaultArray(fld, prologue, mb.loc);
+          } else if (mb.isRef) {
             if (found->args.n != 1)
               cError(found->loc, "reference member '%s' requires one initializer", S(mb.name));
             Expr* rptr = cxxBindRef(found->args[0], mb.ty, mb.isConst, prologue, found->loc);
@@ -7878,11 +7984,22 @@ struct CParser {
           } else if (mb.ty->plain()->kind == Type::Struct) {
             cxxConstruct((CStruct*)mb.ty->plain()->sd, addrOf(fld, types.ptr(mb.ty->plain())), const_cast<Vec<Expr*>&>(found->args), found->loc, prologue);
           } else {
+            if (found->args.n > 1)
+              cError(found->loc, "too many initializers for member '%s'", S(mb.name));
             Expr* iv = found->args.n ? convert(found->args[0], mb.ty, "member initializer") : zero(mb.ty, found->loc);
             prologue.push(store(fld, iv));
           }
         } else if (mb.initTok && (!cf->owner->isUnion || !minits.n)) {
+          u32 start = prologue.n;
           cxxDefaultMemberInit(mb, fld, mark, prologue);
+          if (cf->owner->defaultInit) {
+            if (mb.isBit || prologue.n != start + 1 || prologue.back()->k != SK::Assign)
+              cf->owner->defaultInit = nullptr;
+            else
+              cf->owner->defaultInit->args[mb.field] = prologue.back()->e;
+          }
+        } else if (!cf->owner->isUnion && !mb.isRef && mb.ty->kind == Type::Array && cxxHasDefaults(mb.ty)) {
+          cxxDefaultArray(fld, prologue, mb.loc);
         } else if (!cf->owner->isUnion && !mb.isRef && mb.ty->plain()->kind == Type::Struct) {
           CStruct* ms = (CStruct*)mb.ty->plain()->sd;
           if (ms->defCtor || ms->hasVptr) {
@@ -8216,12 +8333,18 @@ struct CParser {
         CxxFunc* cf = cxxDeclareFunc(dc, csp, d->scope, d, MK_CTOR, curAccess);
         if (k() == T_COLON || k() == T_LBRACE) {
           if (k() == T_COLON) {
-            cf->initListTok = at;
-            while (at < toks.n && k() != T_LBRACE)
-              if (k() == T_LPAREN)
+            cf->initListTok = at++;
+            do {
+              ident("member or base class name");
+              if (k() == T_LT)
+                at = skipAngleBrackets(at);
+              if (k() == T_LBRACE)
+                skipBraces();
+              else if (k() == T_LPAREN)
                 skipParens();
               else
-                at++;
+                cError(loc(), "expected '(' or '{' in constructor initializer");
+            } while (accept(T_COMMA));
           }
           cf->bodyTok = at;
           skipBraces();
@@ -8473,13 +8596,19 @@ struct CParser {
     }
 
     // Emit implicit default ctor if needed
-    bool needSynthCtor = !d->hasUserCtor && (d->hasMemberInit || d->hasVptr || (d->cxxBase && d->cxxBase->defCtor));
-    if (!needSynthCtor && !d->hasUserCtor)
-      for (const Member_& mb : dataMembers)
-        if (!mb.isRef && mb.ty->plain()->kind == Type::Struct && ((CStruct*)mb.ty->plain()->sd)->defCtor)
-          needSynthCtor = true;
-    if (needSynthCtor)
+    bool subCtor = d->cxxBase && d->cxxBase->defCtor;
+    d->hasMemberInit |= d->cxxBase && d->cxxBase->hasMemberInit;
+    for (const Member_& mb : dataMembers) {
+      if (mb.isRef)
+        continue;
+      d->hasMemberInit |= cxxHasDefaults(mb.ty);
+      subCtor |= mb.ty->kind == Type::Struct && ((CStruct*)mb.ty->sd)->defCtor;
+    }
+    if (!d->hasUserCtor && (d->hasMemberInit || d->hasVptr || subCtor)) {
+      if (d->hasMemberInit && !subCtor && !d->hasVptr && !d->dtorFn)
+        d->defaultInit = zero(d->ty, d->loc);
       cxxEmitSynthCtor(d);
+    }
 
     // Pass 2: parse deferred inline method/ctor/dtor bodies
     u32 savedAt = at;
@@ -10088,22 +10217,8 @@ struct CParser {
       } else {
         ss.push(let(ptrV, retype(nameOf(rawV, l), types.ptr(elemTy)), l));
       }
-      if (elemTy->plain()->kind == Type::Struct && ((CStruct*)elemTy->plain()->sd)->defCtor) {
-        CStruct* cs = (CStruct*)elemTy->plain()->sd;
-        Var* iv = newVar(strtab.internf("__new_i_%u", statics++), tuintptr(), l);
-        ss.push(let(iv, num(0, tuintptr(), l), l));
-        Vec<Stmt*> lb;
-        Expr* elemPtr = addrOf(index(nameOf(ptrV, l), nameOf(iv, l), l), types.ptr(elemTy));
-        Vec<Expr*> none;
-        cxxConstruct(cs, elemPtr, none, l, lb);
-        lb.push(store(nameOf(iv, l), mkBin(T_PLUS, nameOf(iv, l), num(1, tuintptr(), l), tuintptr(), l)));
-        Stmt* body = mkS(SK::Block, l);
-        body->body = A.slice(lb);
-        Stmt* loop = mkS(SK::While, l);
-        loop->e = mkBin(T_LT, nameOf(iv, l), nameOf(nv, l), types.tbool, l);
-        loop->then_ = body;
-        ss.push(loop);
-      }
+      if (elemTy->kind == Type::Struct)
+        cxxArrayLoop(nameOf(ptrV, l), nameOf(nv, l), ss, l);
       return seq(ss, nameOf(ptrV, l));
     }
     // Single object new T[(args)]
@@ -10150,22 +10265,12 @@ struct CParser {
     if (isArray) {
       bool hasDtor = elemTy->kind == Type::Struct && ((CStruct*)elemTy->sd)->dtorFn != nullptr;
       if (hasDtor) {
-        CStruct* cs = (CStruct*)elemTy->sd;
         u64 hdrSz = alignUp(types.ptrBytes, elemTy->align());
         Var* rawV = newVar(strtab.internf("__del_raw_%u", statics++), types.ptr(types.tu8), l);
         body.push(let(rawV, advance(retype(nameOf(pv, l), types.ptr(types.tu8)), num(hdrSz, tintptr(), l), true, l), l));
         Var* nv = newVar(strtab.internf("__del_n_%u", statics++), tuintptr(), l);
         body.push(let(nv, deref(retype(nameOf(rawV, l), types.ptr(tuintptr())), l), l));
-        Vec<Stmt*> lb;
-        lb.push(store(nameOf(nv, l), mkBin(T_MINUS, nameOf(nv, l), num(1, tuintptr(), l), tuintptr(), l)));
-        Expr* elemPtr = addrOf(index(nameOf(pv, l), nameOf(nv, l), l), types.ptr(elemTy));
-        lb.push(cxxDestruct(cs, elemPtr, l, false));
-        Stmt* lblk = mkS(SK::Block, l);
-        lblk->body = A.slice(lb);
-        Stmt* loop = mkS(SK::While, l);
-        loop->e = mkBin(T_GT, nameOf(nv, l), num(0, tuintptr(), l), types.tbool, l);
-        loop->then_ = lblk;
-        body.push(loop);
+        cxxArrayLoop(nameOf(pv, l), nameOf(nv, l), body, l, true);
         body.push(cxxFreeCall(nameOf(rawV, l), true, l));
       } else {
         body.push(cxxFreeCall(nameOf(pv, l), true, l));

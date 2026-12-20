@@ -42,6 +42,9 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 In C++ mode, `nullptr` participates in overload resolution as a null
 pointer constant. Constructors apply in-class member initializers in
 declaration order, with explicit member initializers taking precedence.
+Simple constant defaults also initialize static objects. Dynamic static
+initialization and static arrays of classes with member defaults are
+unsupported.
 The C++ test suite runs the Richards workload and checks its packet and
 hold counts on x86-64 and 32-bit PowerPC.
 
