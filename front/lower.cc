@@ -2489,6 +2489,8 @@ struct Lower {
         }
         writeVar(l->var->id, cur, val);
         dbgValue(l->var->id, val);
+      } else if (s->e->k == EK::ArrayLit) {
+        storeLit(addr(l), s->e, l->ty, 1, inUnion(l));
       } else if (l->ty->kind == Type::Struct) {
         Inst* src = addr(s->e);
         copyMem(addr(l), src, l->ty, s->e->ty, inUnion(l), inUnion(s->e));

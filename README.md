@@ -39,6 +39,12 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
   for commands and interactive PTYs, and `/ext2/bin/sh` for piped shells.
   Both systems handle terminal window changes.
 
+In C++ mode, `nullptr` participates in overload resolution as a null
+pointer constant. Constructors apply in-class member initializers in
+declaration order, with explicit member initializers taking precedence.
+The C++ test suite runs the Richards workload and checks its packet and
+hold counts on x86-64 and 32-bit PowerPC.
+
 The `fround` and `prefetch` builtins take constant integer modes. Semantic
 analysis folds the mode before lowering, so `2.0 as i32` selects the same
 rounding as `2` (ceiling).

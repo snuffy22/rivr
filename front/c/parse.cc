@@ -245,6 +245,7 @@ struct Member_ {
   u32 bit = 0;     // its first bit from the start of the struct, in memory order
   u32 bits = 0;
   u32 align = 0;  // explicit member alignment (_Alignas / __attribute__((aligned)))
+  u32 initTok = 0;
   u8 rank = 0;
   bool isBit = false;
   bool packed = false;
@@ -271,6 +272,7 @@ struct CStruct : StructDecl {
   bool isPolymorphic = false;
   bool isAbstract = false;
   bool hasUserCtor = false;
+  bool hasMemberInit = false;
   bool hasVptr = false;
   bool ownsVptr = false;
   bool isTmplSpec = false;
@@ -760,11 +762,13 @@ struct CParser {
     u32 d = 1, paren = 0;
     while (i < toks.n && d > 0) {
       u16 tk = toks[i].k;
-      if (tk == T_LPAREN || tk == T_LBRACK)
+      if (tk == T_LPAREN || tk == T_LBRACK || tk == T_LBRACE)
         paren++;
-      else if ((tk == T_RPAREN || tk == T_RBRACK) && paren > 0)
+      else if ((tk == T_RPAREN || tk == T_RBRACK || tk == T_RBRACE) && paren > 0)
         paren--;
       else if (paren == 0) {
+        if (tk == T_SEMI || tk == T_RBRACE || tk == T_ASSIGN)
+          break;
         if (tk == T_LT)
           d++;
         else if (tk == T_GT)
@@ -2250,6 +2254,8 @@ struct CParser {
   Expr* cast(Expr* e, Type* t) {
     t = t->plain();
     Type* f = e->ty->plain();
+    if (cxx && e->k == EK::Null && isPtr(t))
+      return num(0, t, e->loc);
     if (f == t)
       return e;
     noLongDouble(t, e->loc);
@@ -5525,6 +5531,12 @@ struct CParser {
         expect(T_RPAREN);
         out.push(let(v, nullptr, d.loc));
         cxxConstruct(cs, addrOf(nameOf(v, d.loc), types.ptr(cs->ty)), args, d.loc, out);
+      } else if (cs->hasMemberInit && (k() == T_LBRACE || (k() == T_ASSIGN && k(1) == T_LBRACE))) {
+        accept(T_ASSIGN);
+        Vec<Expr*> args;
+        cxxBraceArgs(args);
+        out.push(let(v, nullptr, d.loc));
+        cxxConstruct(cs, addrOf(nameOf(v, d.loc), types.ptr(cs->ty)), args, d.loc, out);
       } else if (accept(T_ASSIGN)) {
         if (k() == T_LBRACE) {
           Expr* init = initializer(d.ty, d.loc, &out);
@@ -7396,6 +7408,8 @@ struct CParser {
   i32 cxxRankArg(Expr* arg, bool argLval, bool argConst, const CxxParam& p) const {
     Type* from = arg->ty->plain();
     Type* to = p.ty->plain();
+    if (arg->k == EK::Null)
+      return isPtr(to) && (!p.isRef || p.isConst) ? 3 : -1;
     if (from->kind == Type::Array && !(p.isRef && to->kind == Type::Array))
       from = types.ptr(from->elem);
     if (p.isRef) {
@@ -7522,7 +7536,7 @@ struct CParser {
       }
     return viable[best].cf;
   }
-  Expr* cxxBindRef(Expr* arg, Type* targetTy, bool isConstRef, Vec<Stmt*>& pre, const Loc& l) {
+  Expr* cxxBindRef(Expr* arg, Type* targetTy, bool isConstRef, Vec<Stmt*>& pre, const Loc& l, bool allowTemp = true) {
     targetTy = targetTy->plain();
     Type* from = arg->ty->plain();
     if (isLval(arg)) {
@@ -7539,6 +7553,8 @@ struct CParser {
     }
     if (!isConstRef)
       cError(l, "cannot bind non-const reference to rvalue");
+    if (!allowTemp)
+      cError(l, "cannot bind a reference member to a temporary");
     Expr* val = convert(arg, targetTy, "reference binding");
     Var* tmp = newVar(strtab.internf("__reftmp_%u", statics++), targetTy, l);
     tmp->mem = true;
@@ -7660,6 +7676,54 @@ struct CParser {
     Vec<Expr*> args;
     Loc loc;
   };
+  void cxxBraceArgs(Vec<Expr*>& args) {
+    expect(T_LBRACE);
+    while (!accept(T_RBRACE)) {
+      args.push(assignment());
+      if (!accept(T_COMMA)) {
+        expect(T_RBRACE);
+        break;
+      }
+    }
+  }
+  void cxxDefaultMemberInit(const Member_& mb, Expr* fld, u32 paramMark, Vec<Stmt*>& out) {
+    TokPos saved = savePos();
+    at = mb.initTok;
+    pendingGt = inTmplArg = false;
+    // A default member initializer is in class scope.
+    u32 paramEnd = undo.n;
+    auto swapBinding = [&](u32 i) {
+      Undo& u = undo[i];
+      std::swap((u.tag ? tags : names)[u.s], u.old);
+    };
+    for (u32 i = paramEnd; i-- > paramMark;)
+      swapBinding(i);
+    accept(T_ASSIGN);
+    Type* t = mb.ty;
+    if (mb.isRef) {
+      bool braces = accept(T_LBRACE);
+      Expr* arg = assignment();
+      if (braces) {
+        accept(T_COMMA);
+        expect(T_RBRACE);
+      }
+      out.push(store(fld, cxxBindRef(arg, t, mb.isConst, out, mb.loc, false)));
+    } else if (t->kind == Type::Struct && (((CStruct*)t->sd)->hasUserCtor || ((CStruct*)t->sd)->hasMemberInit)) {
+      Vec<Expr*> args;
+      if (k() == T_LBRACE)
+        cxxBraceArgs(args);
+      else
+        args.push(assignment());
+      cxxConstruct((CStruct*)t->sd, addrOf(fld, types.ptr(t)), args, mb.loc, out);
+    } else {
+      out.push(store(fld, initializer(t, mb.loc, &out)));
+    }
+    if (k() != T_COMMA && k() != T_SEMI)
+      cError(loc(), "expected ',' or ';' after member initializer");
+    for (u32 i = paramMark; i < paramEnd; i++)
+      swapBinding(i);
+    restorePos(saved);
+  }
   void cxxDefineFunc(CxxFunc* cf, bool hasInitList = false) {
     Func* f = cf->fn;
     Extern* x = f->pub ? ext(f->name) : nullptr;
@@ -7800,7 +7864,11 @@ struct CParser {
             found = &mi;
             break;
           }
-        Expr* fld = field(nameOf(thisVar, cf->loc), mb.isRef ? types.ptr(mb.ty->plain()) : mb.ty, mb.off, cf->loc);
+        if (mb.isBit && !found && !mb.initTok)
+          continue;
+        Expr* self = nameOf(thisVar, cf->loc);
+        Expr* fld = mb.isBit ? bitMember(self, mb, false, cf->loc)
+                             : field(self, mb.isRef ? types.ptr(mb.ty->plain()) : mb.ty, mb.off, cf->loc);
         if (found) {
           if (mb.isRef) {
             if (found->args.n != 1)
@@ -7813,7 +7881,9 @@ struct CParser {
             Expr* iv = found->args.n ? convert(found->args[0], mb.ty, "member initializer") : zero(mb.ty, found->loc);
             prologue.push(store(fld, iv));
           }
-        } else if (!mb.isRef && mb.ty->plain()->kind == Type::Struct) {
+        } else if (mb.initTok && (!cf->owner->isUnion || !minits.n)) {
+          cxxDefaultMemberInit(mb, fld, mark, prologue);
+        } else if (!cf->owner->isUnion && !mb.isRef && mb.ty->plain()->kind == Type::Struct) {
           CStruct* ms = (CStruct*)mb.ty->plain()->sd;
           if (ms->defCtor || ms->hasVptr) {
             Vec<Expr*> none;
@@ -7840,7 +7910,7 @@ struct CParser {
       }
     }
 
-    Stmt* body = block(false);
+    Stmt* body = cf->isImplicit ? mkS(SK::Block, cf->loc) : block(false);
     leave(mark);
     Vec<Stmt*> ss;
     for (Stmt* h : hoisted)
@@ -7886,6 +7956,35 @@ struct CParser {
       nest -= k() == T_RBRACE;
       at++;
     } while (nest);
+  }
+  void cxxSkipMemberInit() {
+    u32 nest = 0, conditional = 0;
+    for (; at < toks.n; at++) {
+      u16 tk = k();
+      if (!nest) {
+        if (tk == T_SEMI || tk == T_RBRACE || (tk == T_COMMA && !conditional))
+          return;
+        if (tk == C_QUEST)
+          conditional++;
+        else if (tk == T_COLON && conditional)
+          conditional--;
+        else if (tk == T_LT && toks[at - 1].k == T_IDENT) {
+          u32 end = skipAngleBrackets(at);
+          if (end < toks.n && (toks[end - 1].k == T_GT || toks[end - 1].k == T_SHR) &&
+              (toks[end].k == T_LPAREN || toks[end].k == C_DCOLON || toks[end].k == T_LBRACE)) {
+            at = end - 1;
+            continue;
+          }
+        }
+      }
+      if (tk == T_LPAREN || tk == T_LBRACK || tk == T_LBRACE)
+        nest++;
+      else if (tk == T_RPAREN || tk == T_RBRACK || tk == T_RBRACE) {
+        if (!nest)
+          return;
+        nest--;
+      }
+    }
   }
   void cxxCheckAbstract(Type* t, const Loc& l) const {
     if (!cxx || !t)
@@ -7940,59 +8039,13 @@ struct CParser {
     f->pub = !isInAnonNs(d->scope);
     f->ty = types.fn(types.tvoid, ps);
     f->ret = types.tvoid;
-    f->checked = true;
     cf->fn = f;
-    cf->defined = true;
-    if (f->pub) {
-      Extern* x = ext(f->name);
-      x->fn = f;
-      x->defined = true;
-    }
-    addFunc(f);
-    Func* savedFn = fn;
-    fn = f;
-    Var* tv = newVar(strtab.intern("this"), types.ptr(d->ty), d->loc);
-    tv->param = true;
-    tv->mut = false;
-    Vec<Param> fps;
-    Param q;
-    q.name = tv->name;
-    q.loc = d->loc;
-    q.var = tv;
-    fps.push(q);
-    f->params = A.slice(fps);
-    Vec<Stmt*> ss;
-    if (d->cxxBase && (d->cxxBase->defCtor || d->cxxBase->hasVptr)) {
-      Vec<Expr*> none;
-      cxxConstruct(d->cxxBase, retype(nameOf(tv, d->loc), types.ptr(d->cxxBase->ty)), none, d->loc, ss, true);
-    }
-    if (d->hasVptr && d->cxxVtable) {
-      Type* pu8 = types.ptr(types.tu8);
-      Type* vtblPtrTy = types.ptr(pu8);
-      Expr* vpLoc = d->vptrOff ? advance(retype(nameOf(tv, d->loc), pu8), num(d->vptrOff, tintptr(), d->loc), false, d->loc) : nameOf(tv, d->loc);
-      Expr* vaddr = mk(EK::Addr, vtblPtrTy, d->loc);
-      vaddr->var = d->cxxVtable;
-      ss.push(store(deref(retype(vpLoc, types.ptr(vtblPtrTy)), d->loc), vaddr));
-    }
-    for (const Member_& mb : d->members) {
-      if (!mb.name || mb.isRef || mb.name == strtab.intern(".base") || mb.name == strtab.intern(".vptr"))
-        continue;
-      if (mb.ty->plain()->kind == Type::Struct) {
-        CStruct* ms = (CStruct*)mb.ty->plain()->sd;
-        if (ms->defCtor || ms->hasVptr) {
-          Expr* fld = field(nameOf(tv, d->loc), mb.ty, mb.off, d->loc);
-          Vec<Expr*> none;
-          cxxConstruct(ms, addrOf(fld, types.ptr(ms->ty)), none, d->loc, ss);
-        }
-      }
-    }
-    Stmt* b = mkS(SK::Block, d->loc);
-    b->body = A.slice(ss);
-    f->body = b;
-    fn = savedFn;
+    if (f->pub)
+      ext(f->name)->fn = f;
     d->defCtor = cf;
     d->ctors.push(cf);
     allCxxFuncs.push(cf);
+    cxxDefineFunc(cf);
   }
   void cxxBuildVtable(CStruct* d) {
     if (d->cxxBase && d->cxxBase->isPolymorphic) {
@@ -8279,6 +8332,16 @@ struct CParser {
         attributes(&msp);
         mb.align = msp.align;
         mb.packed = msp.packed;
+        if (k() == T_ASSIGN || k() == T_LBRACE) {
+          if (d->isUnion && d->hasMemberInit)
+            cError(mb.loc, "more than one default member initializer in a union");
+          d->hasMemberInit = true;
+          mb.initTok = at;
+          if (accept(T_ASSIGN))
+            cxxSkipMemberInit();
+          else
+            skipBraces();
+        }
         dataMembers.push(mb);
         if (!accept(T_COMMA)) {
           expect(T_SEMI);
@@ -8410,7 +8473,7 @@ struct CParser {
     }
 
     // Emit implicit default ctor if needed
-    bool needSynthCtor = !d->hasUserCtor && (d->hasVptr || (d->cxxBase && d->cxxBase->defCtor));
+    bool needSynthCtor = !d->hasUserCtor && (d->hasMemberInit || d->hasVptr || (d->cxxBase && d->cxxBase->defCtor));
     if (!needSynthCtor && !d->hasUserCtor)
       for (const Member_& mb : dataMembers)
         if (!mb.isRef && mb.ty->plain()->kind == Type::Struct && ((CStruct*)mb.ty->plain()->sd)->defCtor)
