@@ -195,8 +195,8 @@ in one register across branches when its scale needs a separate shift.
 After eliminating redundant loads, jump threading can bypass repeated
 tests. It keeps phi values from different blocks distinct even when they
 have identical inputs, since different edges can select those inputs.
-Duplicating a short return on the only path with a call lets the other
-paths avoid saving and restoring registers.
+Shrink-wrapping keeps early returns outside the stack frame even when
+they share a return block with a path that makes a call.
 At `-O2` and above on System V x86-64, linear scan can keep values in
 caller-saved integer registers that all callees leave intact. The compiler
 tracks writes in previously compiled private functions. Indirect calls,

@@ -213,7 +213,6 @@ inline bool frameLeaves(u8 a) { return a == FA_LEAVE || a == FA_PASS; }
 
 struct MBlock {
   static constexpr bool relocatable = true;
-  static constexpr bool zeroInit = true;
   Vec<MInst> insts;
   Vec<u32> succs;
   Vec<double> weight;  // each successor edge's estimated frequency (Block::weight), empty: unknown
