@@ -830,6 +830,37 @@ build/rivr --verify-ir -O2 prog.rv           # check SSA invariants between pass
 tests/bench/branchcorpus.sh tmp/corpus && g++ -O2 -std=c++17 tests/bench/branchfit.cc -o tmp/branchfit && tmp/branchfit tmp/corpus/*.bh  # fit the static branch heuristics' rates to profiles
 ```
 
+### Building x86-64 krnl with rivr
+
+From a fresh krnl checkout with this version of rivr at `./rivr`, run:
+
+```sh
+make -C rivr -j8 CXX=g++
+rivr/scripts/krnl-x86-64.sh -j8 all
+```
+
+The first command bootstraps the host compiler. The script reuses
+`rivr/build/rivr` if present, so rebuild it after changing rivr. Use a clean
+krnl build directory when switching compilers. The script passes make goals
+and variables through, so the same command accepts `SELFTEST=1` or `run`.
+It substitutes rivr for the literal `llvm-nm` in krnl's heap check in memory.
+The default build includes the native rivr compiler and tools, the EFI image
+and the bzImage with its 32-bit setup stub. It uses krnl's usual packaging
+tools, including Python and zstd. No Clang, LLD or LLVM utilities are needed.
+
+* `rivr krnl-cc` accepts krnl's freestanding x86-64 C++ flags and emits
+  COFF for the kernel and ELF for userspace. The driver accepts the build's
+  warning switches without emulating Clang diagnostics. Both code models
+  assume code and data within RIP-relative reach, including high addresses.
+* `rivr as` and `rivr krnl-cc` on `.S` files support the preprocessed
+  AT&T syntax, macros, directives and mixed 16/32/64-bit instructions used
+  by krnl. Use `-MMD -MP` for make dependencies.
+* `rivr ar rcs ARCHIVE OBJECT...` creates a new indexed regular archive
+  from ELF or COFF objects. Remove an older archive before rebuilding it.
+  `rivr nm [-A] FILE...` lists x86-64 ELF symbols and
+  `rivr strip -o OUTPUT INPUT` strips an ELF executable or shared object.
+  These commands implement the subset used by the build.
+
 ### Linking x86 objects
 
 `rivr ld` reads object files and regular archives directly. For a fresh

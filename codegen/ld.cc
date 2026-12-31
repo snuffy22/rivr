@@ -170,7 +170,7 @@ Target resolve(Object& obj, u32 sym) {
   if (s.sec == -1)
     return {s.value, 0, 0};
   if (s.sec <= 0 || !ref.obj->sections[s.sec - 1].live)
-    fatal("ld: reference to discarded or invalid section");
+    fatal("ld: reference to discarded or invalid section for %.*s in %.*s (%d)", (int)s.name.size(), s.name.data(), (int)ref.obj->name.size(), ref.obj->name.data(), s.sec);
   Section& section = ref.obj->sections[s.sec - 1];
   return {obj.imageBase + section.rva + s.value, section.out, section.offset + s.value};
 }

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "comp/compile.h"
 #include "codegen/jit.h"
+#include "codegen/asm.h"
 #include "codegen/ld.h"
 #include "codegen/target.h"
 #include "comp/diag.h"
@@ -14,9 +15,12 @@
 #include <sys/resource.h>
 #endif
 
+int binaryTool(std::string_view tool, int argc, char** argv);
+
 static void usage() {
   fprintf(stderr,
           "usage: rivr [options] file.rv... (or C sources, file.c)\n"
+          "       rivr krnl-cc|as|ar|nm|strip [options] (freestanding x86 krnl tools)\n"
           "       rivr ld [options] file.obj... (x86-64 ELF or PE32+, see rivr ld --help)\n"
           "       rivr --format [-i | -w | --check] file.rv...: formatted (STYLE.md) to\n"
           "                stdout, in place, or the names of files that differ\n"
@@ -198,6 +202,22 @@ extern "C"
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
   stackRoom(true);
+  using View = std::string_view;
+  View command = argc > 1 ? argv[1] : "";
+  if (command == "ar" || command == "strip" || command == "nm")
+    return binaryTool(command, argc - 2, argv + 2);
+  bool krnlCC = command == "krnl-cc", dep = false, phony = false;
+  if (command == "as")
+    return asmMain(argc - 2, argv + 2);
+  if (krnlCC) {
+    for (int i = 2; i < argc; i++) {
+      View arg = argv[i];
+      if (arg.size() >= 2 && svSub(arg, arg.size() - 2) == ".S")
+        return asmMain(argc - 2, argv + 2);
+    }
+    argc--;
+    argv++;
+  }
   if (argc > 1 && std::string_view(argv[1]) == "ld")
     return ld::run(argc - 2, argv + 2);
   if (argc > 1 && std::string_view(argv[1]) == "--format")
@@ -342,6 +362,34 @@ extern "C"
     if (a == "--") {
       progArgs = i + 1;
       break;
+    }
+    if (krnlCC) {
+      if (a == "--target=x86_64-unknown-windows") {
+        target = "x86-64-windows";
+        continue;
+      }
+      if (a == "--target=x86_64-unknown-none-elf") {
+        target = "x86-64-krnl";
+        continue;
+      }
+      if (a == "-MMD") {
+        dep = true;
+        continue;
+      }
+      if (a == "-MP") {
+        phony = true;
+        continue;
+      }
+      if (a == "-ftls-model=local-exec") {
+        mopts.push("tls-local-exec");
+        continue;
+      }
+      // Both krnl layouts place code and data within RIP-relative range.
+      if (a == "-mcmodel=large" || a == "-mcmodel=small" || a == "-ftls-model=initial-exec" ||
+          a == "-fno-use-cxa-atexit" || a == "-fno-c++-static-destructors" || a == "-nostdinc++" ||
+          a == "-Wall" || a == "-Wextra" || a == "-Werror" || a == "-Wno-error" || a == "-Wno-unused-parameter" ||
+          a == "-Wno-missing-field-initializers" || a == "-Wno-unused-function")
+        continue;
     }
     bool matched = false;
     for (const OptSpec& o : optSpecs)
@@ -684,7 +732,7 @@ extern "C"
   T->loadAddr = jit ? ~0ull : base;
   T->jit = jit;
   const u64 LOW = 1u << 30;  // code from below here is in reach of 31-bit addresses
-  T->fixedLow = !T->pic && !T->pe && !T->macho && !T->hunk && !jit && !shared && (object ? cli.noPic : base < LOW);
+  T->fixedLow = !T->pic && !T->pe && !T->macho && !T->hunk && !jit && !shared && (object ? cli.noPic && !krnlCC : base < LOW);
 
   // destroyed only with --free-at-exit: the exit frees them faster than
   // their destructors (as clang's -disable-free)
@@ -801,6 +849,8 @@ extern "C"
                                  : writeElfObject(path.c_str(), o, *T, opt.debug));
     if (!ok)
       fatal("cannot write '%s'", path.c_str());
+    if (dep)
+      writeDependencies(path.c_str(), phony);
   } else if (out || !(opt.dumpIr || opt.dumpMir || opt.dumpAsm)) {
     if (!out)
       out = "a.out";

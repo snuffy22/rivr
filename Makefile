@@ -290,6 +290,9 @@ test-ld: $(BUILD)/rivr
 	RIVR=$< tests/ld.sh
 	RIVR=$< tests/ldelf.sh
 	RIVR=$< tests/ldstub.sh
+	RIVR=$< tests/as.sh
+	RIVR=$< tests/x86-freestanding.sh
+	RIVR=$< tests/krnl-tools.sh
 
 .PHONY: test-sections
 test test-all: test-sections

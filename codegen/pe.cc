@@ -222,7 +222,7 @@ struct Unwind {
     u8 fpReg;
     u32 s, ns, c, nc;
   };
-  u32 textRva, rva;
+  u32 textRva = 0, rva = 0;
   Vec<Range> ranges;
   Vec<u8> infos;
   Vec<Saved> saves, kept, all;
@@ -507,11 +507,19 @@ struct Unwind {
     close(off + size);
     emit();
   }
+  void table(Vec<u8>& out) {
+    msort(ranges, [](const Range& a, const Range& b) { return a.begin < b.begin; });
+    for (const Range& r : ranges) {
+      put32(out, r.begin);
+      put32(out, r.end);
+      put32(out, r.info);
+    }
+  }
 };
 
 }  // namespace
 
-void buildUnwind(Vec<u8>& infos, Vec<u8>& table, const Obj& o, u32 textRva, u32 rva, Vec<u32>* chains) {
+void buildUnwind(Vec<u8>& infos, Vec<u8>& table, const Obj& o, u32 textRva, u32 rva) {
   Unwind u;
   u.textRva = textRva;
   u.rva = rva;
@@ -520,16 +528,8 @@ void buildUnwind(Vec<u8>& infos, Vec<u8>& table, const Obj& o, u32 textRva, u32 
       u.function(o.text, f.off, f.size, f.cfi);
   if (o.startSize)
     u.function(o.text, o.startOff, o.startSize, o.startCfi);
-  msort(u.ranges, [](const Unwind::Range& a, const Unwind::Range& b) { return a.begin < b.begin; });
   appendBytes(infos, u.infos);
-  for (u32 c : u.chains)
-    if (chains)
-      chains->push(c);
-  for (const Unwind::Range& r : u.ranges) {
-    put32(table, r.begin);
-    put32(table, r.end);
-    put32(table, r.info);
-  }
+  u.table(table);
 }
 
 namespace {
@@ -655,6 +655,13 @@ void iconResources(Vec<Resource>& rs, Vec<u8>& group, std::string_view ico) {
   rs.push(Resource{RES_ICONS, 1, std::string_view((const char*)group.p, group.n)});
 }
 
+struct UnwindTable {
+  static constexpr bool relocatable = true;
+  Unwind u;
+  Vec<u8> data;
+  u32 xsec = 0, psec = 0;
+};
+
 // a section of an object: its bytes (null: zeroed ones), its relocations
 struct ObjSect {
   static constexpr bool relocatable = true;
@@ -747,10 +754,8 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   Layout L0;
   if (debug)
     buildDwarf(o, T, L0, dbg);
-  Vec<u8> xdata, pdata, drectve, esyms;
-  Vec<u32> chains, values;
-  if (w64)
-    buildUnwind(xdata, pdata, o, 0, 0, &chains);
+  Vec<u8> drectve, esyms;
+  Vec<u32> values;
   if (o.ehSyms >= 0)
     buildSyms(esyms, o, T, L0, &values);
   Vec<u8> impUsed;
@@ -806,7 +811,7 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     return addObjSect(secs, name, raw, size, flags, align);
   };
   u32 text = section(".text", &o.text, o.text.n, SCN_CODE | SCN_EXEC | SCN_READ, o.textAlign);
-  u32 sec[Global::NONE] = {}, dsec[DS_COUNT] = {}, xsec = 0, esec = 0;
+  u32 sec[Global::NONE] = {}, dsec[DS_COUNT] = {}, esec = 0;
   if (o.rodata.n)
     sec[Global::RODATA] = section(".rdata", &o.rodata, o.rodata.n, SCN_DATA | SCN_READ, sectAlign(o, Global::RODATA));
   if (o.data.n)
@@ -838,24 +843,33 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     flags |= SCN_READ | (x.written ? 0u + SCN_WRITE : 0) | (x.comdat ? 0u + SCN_COMDAT : 0);
     x.number = section(x.name ? S(x.name) : names[x.kind], bss ? nullptr : &x.bytes, x.size, flags, x.align);
   }
-  // by section, that of all other code last: its functions' unwind information
-  Vec<Vec<u8>> tables;
-  Vec<u32> tableSec;
-  if (pdata.n) {
-    xsec = section(".xdata", &xdata, xdata.n, SCN_DATA | SCN_READ, 4);
+  // Both the function table and its chained unwind records reference code.
+  // Associate both with the COMDAT so discarding a duplicate removes every
+  // relocation to that copy of the function.
+  Vec<UnwindTable> tables;
+  if (w64) {
     tables.resize(own.secs.n + 1);
-    for (u32 at = 0; at < pdata.n; at += PE_FUNCTION) {
-      const OwnSpan* x = own.find(Global::NONE, getN(&pdata[at], 4, false));
-      appendBytes(tables[x && own.secs[x->sect].comdat ? x->sect : own.secs.n], &pdata[at], PE_FUNCTION);
-    }
-    tableSec.assign(tables.n, 0);
+    for (const ObjFunc& f : o.funcs)
+      if (f.emitted) {
+        const OwnSpan* x = own.find(Global::NONE, f.off);
+        tables[x && own.secs[x->sect].comdat ? x->sect : own.secs.n].u.function(o.text, f.off, f.size, f.cfi);
+      }
+    if (o.startSize)
+      tables.back().u.function(o.text, o.startOff, o.startSize, o.startCfi);
     for (u32 k = 0; k < tables.n; k++) {
-      if (!tables[k].n)
+      UnwindTable& t = tables[k];
+      if (!t.u.ranges.n)
         continue;
-      const bool comdat = k < own.secs.n;
-      tableSec[k] = section(".pdata", &tables[k], tables[k].n, SCN_DATA | SCN_READ | (comdat ? 0u + SCN_COMDAT : 0), 4);
-      if (comdat)
-        secs.back().assoc = (u16)own.secs[k].number;
+      t.u.table(t.data);
+      auto unwindSection = [&](const char* name, Vec<u8>& data) {
+        const bool comdat = k < own.secs.n;
+        u32 n = section(name, &data, data.n, SCN_DATA | SCN_READ | (comdat ? 0u + SCN_COMDAT : 0), 4);
+        if (comdat)
+          secs.back().assoc = (u16)own.secs[k].number;
+        return n;
+      };
+      t.xsec = unwindSection(".xdata", t.u.infos);
+      t.psec = unwindSection(".pdata", t.data);
     }
   }
   if (esyms.n)
@@ -1009,7 +1023,7 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   if (esec)
     reloc(sec[Global::RELRO], (u64)o.ehSyms, secs[esec - 1].sym, word);
   // a table entry: where its code begins and ends, its unwind info
-  auto entry = [&](u32 s, u32 at) {
+  auto entry = [&](u32 s, u32 at, u32 xsec) {
     u8* p = &(*secs[s - 1].raw)[at];
     const u64 beg = getN(p, 4, false), size = getN(p + 4, 4, false) - beg;
     const Place x = placedAt(Global::NONE, beg);
@@ -1019,11 +1033,12 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     reloc(s, at + 4, secs[x.sect - 1].sym, REL_ADDR32NB);
     reloc(s, at + 8, secs[xsec - 1].sym, REL_ADDR32NB);
   };
-  for (u32 c : chains)
-    entry(xsec, c);
-  for (u32 k = 0; k < tables.n; k++)
-    for (u32 at = 0; at < tables[k].n; at += PE_FUNCTION)
-      entry(tableSec[k], at);
+  for (UnwindTable& t : tables) {
+    for (u32 c : t.u.chains)
+      entry(t.xsec, c, t.xsec);
+    for (u32 at = 0; at < t.data.n; at += PE_FUNCTION)
+      entry(t.psec, at, t.xsec);
+  }
   // DWARF: an offset in a debug section, the address of code or data
   for (u32 k = 0; k < dbg.n; k++)
     for (const DwarfFix& f : dbg[k].fixes) {

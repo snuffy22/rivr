@@ -2225,7 +2225,7 @@ void Image::write(const Options& opts, u64 entry) {
     if (!s.size)
       s.size = s.data.n;
     if ((!zero && s.size != s.data.n) || s.size > UINT32_MAX || s.addr + s.size < s.addr)
-      fatal("ld: invalid output section size");
+      fatal("ld: invalid output section size for %.*s: %llu vs %u", (int)s.name.size(), s.name.data(), (unsigned long long)s.size, s.data.n);
     u64 off = pos;
     if (s.size && (s.flags & SHF_ALLOC)) {
       u32 flags = PF_R | ((s.flags & SHF_WRITE) ? PF_W : 0) | ((s.flags & SHF_EXECINSTR) ? PF_X : 0);

@@ -182,7 +182,7 @@ void dynamic(const Options& opts, Inputs& in) {
     if (s->align > UINT32_MAX || s->offset > UINT32_MAX || s->size > UINT32_MAX - s->offset)
       fatal("ld: dynamic section too large");
     dst.size = s->offset + s->size;
-    if (s->data && s->size) {
+    if (dst.type != NoBits) {
       padTo(dst.data, s->offset);
       appendBytes(dst.data, s->data, s->size);
     }

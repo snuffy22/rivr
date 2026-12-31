@@ -39,7 +39,13 @@ void staticImage(const Options& opts, Inputs& in, const Vec<Action>& actions) {
   auto& out = image.sections;
   Vec<Section*> parts;
   Vec<Symbol*> got;
-  Section common, table;
+  Section common, table, weak;
+  // A direct branch cannot reach zero from a high image. Keep the GOT
+  // value null for address tests and route only calls through this thunk.
+  static const u8 jumpZero[] = {0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  auto weakCall = [](u32 type, const Symbol& s) {
+    return type == Plt32 && s.bind == 2 && !s.sec && !s.common && !s.absolute;
+  };
   common.name = "COMMON";
   common.flags = Alloc | Write;
   common.type = NoBits;
@@ -75,6 +81,8 @@ void staticImage(const Options& opts, Inputs& in, const Vec<Action>& actions) {
           parts.push(&s);
           for (auto& r : s.rels) {
             Symbol& target = *r.sym->def;
+            if (weakCall(r.type, target))
+              weak.live = true;
             if (gotRel(r.type) && !target.got) {
               got.push(&target);
               target.got = got.n;
@@ -86,6 +94,13 @@ void staticImage(const Options& opts, Inputs& in, const Vec<Action>& actions) {
           }
         }
     }
+  if (weak.live) {
+    weak.name = ".text";
+    weak.flags = Alloc | Exec;
+    weak.data = jumpZero;
+    weak.size = sizeof jumpZero;
+    parts.push(&weak);
+  }
   if (common.size) {
     common.live = true;
     parts.push(&common);
@@ -264,7 +279,9 @@ void staticImage(const Options& opts, Inputs& in, const Vec<Action>& actions) {
       if (r.type == Abs64) {
         if (target.sec)
           fix(place, value);
-      } else if (r.type == Pc32 || r.type == Plt32 || r.type == Pc64)
+      } else if (weakCall(r.type, target))
+        value = weak.addr + r.add - place;
+      else if (r.type == Pc32 || r.type == Plt32 || r.type == Pc64)
         value -= place;
       else if (gotRel(r.type))
         value = table.addr + (target.got - 1) * 8 + r.add - place;
