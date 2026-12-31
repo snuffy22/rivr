@@ -832,26 +832,35 @@ tests/bench/branchcorpus.sh tmp/corpus && g++ -O2 -std=c++17 tests/bench/branchf
 
 ### Self-hosting on x86-64 Linux
 
-With a working rivr seed that supports versioned ELF imports, run
+From an x86-64 Linux rivr seed with the assembler and static linker, run
 
 ```sh
 make -j8 -f scripts/selfhost-linux.mk RIVR=build/rivr check
 ```
 
-This builds `build/rivr-selfhost` with all backends, uses it to rebuild
-itself, compares the two binaries byte for byte and compiles a rivr source
-file. Omit `check` for just the first build. Set `OUT` to change the output
-path. Keep it separate from the seed.
+This builds `build/rivr-selfhost` with all backends, tests the runtime,
+rebuilds the compiler with itself, compares the two binaries byte for
+byte and compiles a rivr source file. Omit `check` for just the first
+build. Set `OUT` to change the output path. Keep it separate from the seed.
+For a seed predating `-nostdinc`, pass `STDINC=` on the first invocation.
+The second build always disables default include paths.
 
-Both stages use rivr for C++17 compilation and `rivr ld` for PIE linking.
-The compiler uses rivr's C++ headers, including the self-host atomic
-operations. A small adapter registers thread-local destructors with glibc.
-GCC headers, libstdc++, libgcc and an external linker are unnecessary.
-The host still supplies glibc development headers, `Scrt1.o`, libc, libm and
-the dynamic loader. The defaults match Debian x86-64. Override `LIBDIR`,
-`INCDIR`, `MULTIARCH` and `LOADER` for other glibc layouts.
-The linker selects default symbol versions from shared libraries and
-records the required versions in the output.
+The static compiler uses rivr's own headers, C runtime, math library,
+assembler and ELF linker. It has no ELF interpreter or shared-library
+dependencies. Linux supplies system calls and procfs for canonical paths.
+The single-threaded startup code sets up the thread pointer, runs global
+constructors and calls thread-local and global destructors on exit.
+The bundled C library covers the compiler's needs. Its printf formats
+long double arguments at double precision.
+
+The compiler can still use installed system headers for user programs.
+`MULTIARCH` sets the header directory under `/usr/include` for those
+programs. Plain `--jit` runs in process. With explicit `-l` libraries the
+static compiler instead builds the guest ELF in a memory file and uses
+`execveat` to run it. The guest needs its requested libraries and the
+Linux dynamic loader. This mode requires executable memfds and uses the
+guest's ELF debug information instead of GDB's JIT interface.
+The embedded static JIT accepts explicit host symbol bindings.
 
 ### Building x86-64 krnl with rivr
 
