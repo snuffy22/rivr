@@ -12,35 +12,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codegen/dwarf.h"
 #include "codegen/link.h"
+#include "codegen/peformat.h"
 #include <algorithm>
 #include <string_view>
 #include <sys/stat.h>
 
+using namespace pe;
+
 namespace {
 
-enum : u32 {
-  SCN_CODE = 0x20,
-  SCN_DATA = 0x40,
-  SCN_BSS = 0x80,
-  SCN_INFO = 0x200,
-  SCN_REMOVE = 0x800,
-  SCN_COMDAT = 0x1000,
-  SCN_ALIGN = 1 << 20,  // times 1 + log2 of the bytes
-  SCN_MANY_RELOCS = 0x01000000,
-  SCN_DISCARDABLE = 0x02000000,
-  SCN_EXEC = 0x20000000,
-  SCN_READ = 0x40000000,
-  SCN_WRITE = 0x80000000,
-};
-// file header characteristics: not movable, executable, a DLL; PE32+:
-// addresses above 2 GiB, PE32: a 32-bit machine
-const u32 FILE_FIXED = 0x0001, FILE_EXEC = 0x0002, FILE_DLL = 0x2000, FILE_LARGE = 0x0020, FILE_32BIT = 0x0100;
-// DLL characteristics: any 64-bit address, movable, no execution of data pages, no SEH
-const u32 DLL_HIGH_VA = 0x20, DLL_MOVABLE = 0x40, DLL_NX = 0x100, DLL_NO_SEH = 0x400;
-// the optional header of PE32, PE32+'s wider fields; the headers before it
-const u32 OPT_HEADER = 224, OPT_WIDE = 16, DOS_PE_FILE = 64 + 4 + 20;
-const u32 FILE_ALIGN = 512, SECT_HEADER = 40, NAME_BYTES = 8, DIRS = 16;
-const u32 DIR_EXPORT = 0, DIR_IMPORT = 1, DIR_RESOURCE = 2, DIR_EXCEPTION = 3, DIR_RELOC = 5, DIR_TLS = 9, DIR_IAT = 12, DIR_ENTRY = 20;
 // resources: the type of a manifest, an executable's (WinUser.h: RT_MANIFEST,
 // CREATEPROCESS_MANIFEST_RESOURCE_ID); their language, US English as rc's
 const u32 RES_MANIFEST = 24, RES_PROCESS = 1, RES_LANGUAGE = 0x409;
@@ -75,8 +55,6 @@ const char MANIFEST[] = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"
 </windowsSettings></application>
 </assembly>
 )";
-// base relocations: of a 32-bit and a 64-bit address word; their blocks' page
-const u32 BASED_HIGHLOW = 3, BASED_DIR64 = 10, BASED_PAGE = 4096;
 // a DLL's preferred addresses (Microsoft's linker's defaults)
 const u64 DLL_BASE = 0x10000000, DLL_BASE64 = 0x180000000;
 // unwind operations, the bytes a prologue's code offset reaches
@@ -92,12 +70,6 @@ const u32 PROLOG_MAX = 255;
 // symbols: a function (type), external or static (storage class), COMDAT selection
 const u32 SYM_FUNCTION = 0x20, SYM_EXTERNAL = 2, SYM_STATIC = 3;
 const u8 COMDAT_SELECT_ANY = 2, COMDAT_SELECT_ASSOCIATIVE = 5;
-// an object's relocation types: an address word (IMAGE_REL_AMD64_ADDR64,
-// IMAGE_REL_I386_DIR32), x86-64's 32-bit address without the image base, the
-// offset in the symbol's section; a relocation's bytes; the most relocations
-// a section header counts
-const u16 REL_ADDR64 = 1, REL_ADDR32 = 2, REL_DIR32 = 6, REL_ADDR32NB = 3, REL_SECREL = 11;
-const u32 RELOC_BYTES = 10, RELOCS_MAX = 0xFFFF;
 // what the main thread's stack may grow to: Windows commits a page as its
 // guard page is touched (frames of a page or more probe, see the prologue)
 const u64 STACK = 8 << 20;
@@ -683,23 +655,6 @@ void iconResources(Vec<Resource>& rs, Vec<u8>& group, std::string_view ico) {
   rs.push(Resource{RES_ICONS, 1, std::string_view((const char*)group.p, group.n)});
 }
 
-// the base relocations of the address words at sites (RVAs): a block for
-// each page with them, its address, its bytes and an entry of type and
-// offset for each word, the block padded to four bytes by an entry of
-// type 0
-void buildBaseRelocs(Vec<u8>& out, Vec<u32>& sites, u32 type) {
-  msort(sites, [](u32 a, u32 b) { return a < b; });
-  for (u32 k = 0; k < sites.n;) {
-    u32 at = out.n, page = sites[k] & ~(BASED_PAGE - 1);
-    put32(out, page);
-    put32(out, 0);
-    for (; k < sites.n && (sites[k] & ~(BASED_PAGE - 1)) == page; k++)
-      put16(out, type << 12 | (sites[k] - page));
-    padTo(out, alignUp(out.n, 4));
-    setN(&out[at + 4], out.n - at, 4, false);
-  }
-}
-
 // a section of an object: its bytes (null: zeroed ones), its relocations
 struct ObjSect {
   static constexpr bool relocatable = true;
@@ -1140,7 +1095,9 @@ static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool de
   L.iatVA = alignUp(L.bssVA + o.bss, page);
   Vec<u8> idata, ro, esyms, edata, rsrc, moves;
   // the image's address words (RVAs), for the loader to move it
-  Vec<u32> sites, values;
+  Vec<BaseReloc> sites;
+  Vec<u32> values;
+  const u32 kind = w64 ? BASED_DIR64 : BASED_HIGHLOW;
   u32 dir = 0, iat = 0;
   if (o.imports.n)
     buildImports(idata, o, (u32)(L.iatVA - base), w, dir, iat);
@@ -1150,7 +1107,7 @@ static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool de
     i64 a = 0;
     u16 type = T.coffReloc(r, a);
     if (!w64 && type == REL_DIR32)
-      sites.push((u32)(L.textVA - base) + r.off);
+      sites.push(BaseReloc{(u32)(L.textVA - base) + r.off, kind});
     else if (w64 && type == REL_ADDR32) {
       if (shared)
         fatal("%s: code with a 32-bit absolute address cannot be in a DLL", T.name);
@@ -1160,15 +1117,15 @@ static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool de
   link(o, T, L);
   for (const DataReloc& r : o.dataRelocs)
     if (r.skind != RS_DATA || o.dataSec[r.sym] != Global::NONE)
-      sites.push((u32)((r.sect == Global::RELRO ? L.relroVA : L.dataVA) - base + r.off));
+      sites.push(BaseReloc{(u32)((r.sect == Global::RELRO ? L.relroVA : L.dataVA) - base + r.off), kind});
   // a program with a frame table: its word of the symbols' image
   u64 esymVA = alignUp(L.iatVA + idata.n, page);
   if (o.ehSyms >= 0) {
     buildSyms(esyms, o, T, L, &values);
     setN(&o.relro[(u32)o.ehSyms], esymVA, w, false);
-    sites.push((u32)(L.relroVA - base + o.ehSyms));
+    sites.push(BaseReloc{(u32)(L.relroVA - base + o.ehSyms), kind});
     for (u32 v : values)
-      sites.push((u32)(esymVA - base) + v);
+      sites.push(BaseReloc{(u32)(esymVA - base) + v, kind});
   }
   Vec<u8> xdata, pdata;
   u64 xdataVA = alignUp(esymVA + esyms.n, page);
@@ -1191,7 +1148,7 @@ static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool de
     buildResources(rsrc, res, (u32)(rsrcVA - base));
   u64 movesVA = alignUp(rsrcVA + rsrc.n, page);
   if (!fixed)
-    buildBaseRelocs(moves, sites, w64 ? BASED_DIR64 : BASED_HIGHLOW);
+    buildBaseRelocs(moves, sites);
   Vec<DebugSection> dbg;
   if (debug)
     buildDwarf(o, T, L, dbg);

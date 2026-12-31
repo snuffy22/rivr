@@ -284,6 +284,11 @@ test test-all: test-rv32
 test-rv32: $(BUILD)/rivr
 	RIVR=$< tests/rv32.sh
 
+.PHONY: test-ld
+test test-all: test-ld
+test-ld: $(BUILD)/rivr
+	RIVR=$< tests/ld.sh
+
 .PHONY: test-sections
 test test-all: test-sections
 test-sections: $(BUILD)/rivr
