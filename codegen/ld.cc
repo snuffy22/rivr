@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codegen/ld.h"
+#include "codegen/ldelf.h"
 #include "comp/compile.h"
 #include <cerrno>
 
@@ -175,13 +176,25 @@ Target resolve(Object& obj, u32 sym) {
 }
 
 int run(int argc, char** argv) {
+  for (int i = 0; i < argc; i++) {
+    Name arg = argv[i];
+    if (arg == "-m" && i + 1 < argc && Name(argv[i + 1]) == "elf_i386")
+      return stub(argc, argv);
+  }
+  for (int i = 0; i < argc; i++) {
+    Name arg = argv[i];
+    if (!arg.empty() && arg.front() == '-' && arg != "--help")
+      return ldelf::run(argc, argv);
+  }
   Options opts;
   Vec<Object> objects;
   Vec<char*> inputs;
   for (int i = 0; i < argc; i++) {
     Name a = argv[i];
     if (a == "--help" || a == "/?") {
-      puts("usage: rivr ld /entry:NAME /out:FILE [options] OBJECT...\n"
+      puts("usage: rivr ld -o FILE [-T SCRIPT] [--gc-sections] [-pie | -shared] OBJECT... (x86-64 ELF)\n"
+           "       rivr ld -m elf_i386 --oformat binary -Ttext 0 -o FILE OBJECT (boot stub)\n"
+           "       rivr ld /entry:NAME /out:FILE [options] OBJECT...\n"
            "  x86-64 COFF objects and archives to a freestanding PE32+ image\n"
            "  /subsystem:efi_application (default) or /subsystem:native\n"
            "  /base:ADDRESS  /opt:ref  /nodefaultlib  /fixed:no");

@@ -17,7 +17,7 @@
 static void usage() {
   fprintf(stderr,
           "usage: rivr [options] file.rv... (or C sources, file.c)\n"
-          "       rivr ld [options] file.obj... (x86-64 COFF to PE32+, see rivr ld --help)\n"
+          "       rivr ld [options] file.obj... (x86-64 ELF or PE32+, see rivr ld --help)\n"
           "       rivr --format [-i | -w | --check] file.rv...: formatted (STYLE.md) to\n"
           "                stdout, in place, or the names of files that differ\n"
           "  -o FILE       output executable (default a.out), object or shared object\n"

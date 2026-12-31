@@ -23,31 +23,18 @@ Name shortName(const u8* p) {
   return svSub(s, 0, s.find('\0'));
 }
 
-struct Reader {
-  Name path, bytes;
+}  // namespace
 
-  [[noreturn]] void error(const char* what) const {
-    fatal("%.*s: %s", (int)path.size(), path.data(), what);
-  }
-  const u8* at(u64 off, u64 len) const {
-    if (off > bytes.size() || len > bytes.size() - off)
-      error("truncated linker input");
-    return (const u8*)bytes.data() + off;
-  }
-  u32 decimal(Name field) const {
-    if (field.empty())
-      error("missing decimal field");
-    u64 n = 0;
-    for (char c : field)
-      if (c < '0' || c > '9' || (n = n * 10 + c - '0') > UINT32_MAX)
-        error("invalid decimal field");
-    return (u32)n;
-  }
-  void object(Object& o, bool archive) const;
-  void archive(Vec<Object>& objects) const;
-};
-
-void Reader::object(Object& o, bool archive) const {
+u32 Reader::decimal(Name field) const {
+  if (field.empty())
+    error("missing decimal field");
+  u64 n = 0;
+  for (char c : field)
+    if (c < '0' || c > '9' || (n = n * 10 + c - '0') > UINT32_MAX)
+      error("invalid decimal field");
+  return (u32)n;
+}
+void Reader::object(Object& o) const {
   o.name = path;
   o.archive = archive;
   const u8* h = at(0, HEADER);
@@ -165,7 +152,11 @@ void Reader::object(Object& o, bool archive) const {
   }
 }
 
-void Reader::archive(Vec<Object>& objects) const {
+void Reader::each(void* ctx, void (*visit)(const Reader&, void*)) const {
+  if (svSub(bytes, 0, 8) != "!<arch>\n") {
+    visit(*this, ctx);
+    return;
+  }
   Name names;
   for (u64 off = 8; off < bytes.size();) {
     const char* p = (const char*)at(off, MEMBER);
@@ -208,16 +199,13 @@ void Reader::archive(Vec<Object>& objects) const {
     if (name.empty())
       error("empty archive name");
     if (name != "__.SYMDEF" && name != "__.SYMDEF SORTED")
-      Reader{name, member}.object(objects.add(), true);
+      visit(Reader{name, member, true}, ctx);
   }
 }
-}  // namespace
 
 void readInput(Name path, Name bytes, Vec<Object>& objects) {
-  Reader r{path, bytes};
-  if (svSub(bytes, 0, 8) == "!<arch>\n")
-    r.archive(objects);
-  else
-    r.object(objects.add(), false);
+  Reader{path, bytes}.each(&objects, [](const Reader& file, void* ctx) {
+    file.object(static_cast<Vec<Object>*>(ctx)->add());
+  });
 }
 }  // namespace ld

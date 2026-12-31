@@ -53,6 +53,22 @@ struct Target {
   u64 va;
   u32 out, offset;  // one-based output section, offset within it
 };
+struct Reader {
+  Name path, bytes;
+  bool archive = false;
+
+  [[noreturn]] void error(const char* what) const {
+    fatal("%.*s: %s", (int)path.size(), path.data(), what);
+  }
+  const u8* at(u64 off, u64 len) const {
+    if (off > bytes.size() || len > bytes.size() - off)
+      error("truncated linker input");
+    return (const u8*)bytes.data() + off;
+  }
+  u32 decimal(Name field) const;
+  void each(void* ctx, void (*visit)(const Reader&, void*)) const;
+  void object(Object& o) const;
+};
 void readInput(Name path, Name bytes, Vec<Object>& objects);
 Target resolve(Object& obj, u32 sym);
 void writeImage(const Options& opts, Vec<Object>& objects, Object& entryObj, u32 entrySym);

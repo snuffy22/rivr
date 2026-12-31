@@ -830,33 +830,54 @@ build/rivr --verify-ir -O2 prog.rv           # check SSA invariants between pass
 tests/bench/branchcorpus.sh tmp/corpus && g++ -O2 -std=c++17 tests/bench/branchfit.cc -o tmp/branchfit && tmp/branchfit tmp/corpus/*.bh  # fit the static branch heuristics' rates to profiles
 ```
 
-### Linking x86-64 COFF objects
+### Linking x86 objects
 
-`rivr ld` links freestanding x86-64 COFF objects and regular archives into
-PE32+ EFI applications or native images. It reads the objects directly,
-selects archive members for live references, resolves symbols and emits the
-base relocations the loader needs. `/opt:ref` drops unreachable COMDATs.
-The input can come from `rivr -c --target x86-64-windows` or Clang.
+`rivr ld` reads object files and regular archives directly. For a fresh
+x86-64 krnl build, run the following from a rivr checkout beside krnl,
+with krnl's rivr submodule initialized. Use a clean build directory when
+switching linkers because make does not track changes to the link command.
+
+```sh
+make
+make -C ../krnl ARCH=x86_64 LD="$PWD/build/rivr ld" LLDLINK="$PWD/build/rivr ld" all
+```
+
+**ELF64.** The linker selects archive members on demand, resolves weak and
+strong symbols, selects COMDAT groups and follows relocation references
+for `--gc-sections`. It builds static executables, self-relocating PIEs,
+shared libraries and PIEs with an interpreter. Dynamic links use eager
+binding, a System V hash table and the initial-exec TLS model. Static
+links support local-exec TLS. The script subset used by krnl's
+`user64.ld` and `user_pie.ld` includes `ENTRY`, `SECTIONS`, location counter
+assignments, alignment, trailing wildcards, `KEEP`, initializer priority,
+provided symbols, the TLS alignment assertion and `/DISCARD/`.
+
+```sh
+build/rivr ld -o app --gc-sections start.o lib.a
+build/rivr ld -shared -z now --soname=libfoo.so -o libfoo.so foo.o
+build/rivr ld -pie --dynamic-linker=/boot/ld.so -o client crt1.o client.o libfoo.so
+```
+
+**ELF32.** The i386 flat binary mode accepts one relocatable object with
+one nonempty allocatable code section, as used by krnl's setup stub.
+
+```sh
+build/rivr ld -m elf_i386 --image-base=0x0 --oformat binary -Ttext 0x0 -o setup.bin setup.o
+```
+
+**PE32+.** The x86-64 COFF path builds EFI applications and native images,
+including loader base relocations. `/opt:ref` drops unreachable COMDATs.
+Inputs can come from `rivr -c --target x86-64-windows` or Clang.
 
 ```sh
 build/rivr ld /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:BOOTX64.EFI boot.obj kern.a
 build/rivr ld /subsystem:native /entry:bzimage_entry_32 /base:0x100000 /fixed:no /nodefaultlib /opt:ref /out:krnl_bz.pe entry.obj boot.obj kern.a
 ```
 
-For a fresh krnl build, run this from the rivr checkout with krnl beside it
-and its rivr submodule initialized. When switching linkers in an existing
-build, remove the old `BOOTX64.EFI` and `krnl_bz.pe` first so make relinks them.
-
-```sh
-make
-make -C ../krnl ARCH=x86_64 LLDLINK="$PWD/build/rivr ld" all
-```
-
-This replaces the two kernel PE links. The 32-bit setup stub and ELF user
-programs still use krnl's `LD`. The command accepts the options above, with
-`/subsystem:efi_application` and image base `0x140000000` as defaults.
-It does not implement DLL imports, TLS, BigObj, thin archives or linker
-scripts. Run `make test-ld` with Clang, llvm-ar and llvm-readobj on PATH.
+These modes cover krnl's link commands. General GNU scripts, thin archives,
+ELF symbol versions, lazy binding, PE DLL imports and BigObj are unsupported.
+Run `make test-ld` with Clang, llvm-ar, llvm-readobj and ld.lld on PATH.
+The flat binary test uses ld.lld for comparison.
 
 ### Optimization statistics
 
