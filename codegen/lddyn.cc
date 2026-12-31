@@ -59,6 +59,13 @@ void dynamic(const Options& opts, Inputs& in) {
     u32 idx = image.add(".interp", 1, Alloc, 1);
     putZStr(out[idx].data, opts.interp);
   }
+  u32 versym = 0, verneed = 0;
+  for (auto& obj : in.objects)
+    if (obj.versions.n) {
+      versym = image.add(".gnu.version", 0x6fffffff, Alloc, 2, 2);
+      verneed = image.add(".gnu.version_r", 0x6ffffffe, Alloc, 4);
+      break;
+    }
   u32 dynsym = image.add(".dynsym", 11, Alloc, 8, SymSize), hash = image.add(".hash", 5, Alloc, 4, 4),
       dynstr = image.add(".dynstr", 3, Alloc, 1), rela = image.add(".rela.dyn", 4, Alloc, 8, RelaSize),
       ro = image.add(".rodata", 1, Alloc, 8), text = image.add(".text", 1, Alloc | Exec, 16),
@@ -212,6 +219,55 @@ void dynamic(const Options& opts, Inputs& in) {
     setN(bucket, s->dyn, 4, false);
   }
 
+  // Translate each provider's local version indices to output indices.
+  u32 providers = 0;
+  if (versym) {
+    out[versym].link = dynsym;
+    out[verneed].link = dynstr;
+    auto& ids = out[versym].data;
+    auto& needs = out[verneed].data;
+    put16(ids, 0);
+    for (u32 i = 1; i < count; i++)
+      put16(ids, 1);
+    u32 next = 2, prev = 0;
+    for (auto& obj : in.objects)
+      if (obj.versions.n) {
+        Vec<u32> map;
+        map.resize(obj.versions.n);
+        u32 base = needs.n, n = 0;
+        for (auto& s : obj.symbols)
+          if (s.dyn && s.version) {
+            u32& id = map[s.version];
+            if (!id) {
+              if (next >= 0x8000)
+                fatal("ld: too many symbol versions");
+              if (!n) {
+                if (providers++)
+                  setN(needs.p + prev + 12, base - prev, 4, false);
+                prev = base;
+                put16(needs, 1);
+                put16(needs, 0);
+                put32(needs, putZStr(strings, obj.soname));
+                put32(needs, 16);
+                put32(needs, 0);
+              } else
+                setN(needs.p + needs.n - 4, 16, 4, false);
+              id = next++;
+              Name name = obj.versions[s.version];
+              put32(needs, elfHash(name.data()));
+              put16(needs, 0);
+              put16(needs, id);
+              put32(needs, putZStr(strings, name));
+              put32(needs, 0);
+              n++;
+            }
+            setN(ids.p + 2 * s.dyn, id, 2, false);
+          }
+        if (n)
+          setN(needs.p + base + 2, n, 2, false);
+      }
+    out[verneed].info = providers;
+  }
   auto& tags = out[dyn].data;
   auto tag = [&](u64 key, u64 value) {
     put64(tags, key);
@@ -233,7 +289,13 @@ void dynamic(const Options& opts, Inputs& in) {
     ptr(25, init);
   if (out[fini].size)
     ptr(26, fini);
+  if (providers) {
+    ptr(0x6ffffff0, versym);
+    ptr(0x6ffffffe, verneed);
+  }
   u32 last = tags.n;
+  if (providers)
+    tag(0x6fffffff, providers);
   tag(10, strings.n);
   tag(11, SymSize);
   if (out[rela].size) {

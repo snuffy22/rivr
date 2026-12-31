@@ -830,6 +830,29 @@ build/rivr --verify-ir -O2 prog.rv           # check SSA invariants between pass
 tests/bench/branchcorpus.sh tmp/corpus && g++ -O2 -std=c++17 tests/bench/branchfit.cc -o tmp/branchfit && tmp/branchfit tmp/corpus/*.bh  # fit the static branch heuristics' rates to profiles
 ```
 
+### Self-hosting on x86-64 Linux
+
+With a working rivr seed that supports versioned ELF imports, run
+
+```sh
+make -j8 -f scripts/selfhost-linux.mk RIVR=build/rivr check
+```
+
+This builds `build/rivr-selfhost` with all backends, uses it to rebuild
+itself, compares the two binaries byte for byte and compiles a rivr source
+file. Omit `check` for just the first build. Set `OUT` to change the output
+path. Keep it separate from the seed.
+
+Both stages use rivr for C++17 compilation and `rivr ld` for PIE linking.
+The compiler uses rivr's C++ headers, including the self-host atomic
+operations. A small adapter registers thread-local destructors with glibc.
+GCC headers, libstdc++, libgcc and an external linker are unnecessary.
+The host still supplies glibc development headers, `Scrt1.o`, libc, libm and
+the dynamic loader. The defaults match Debian x86-64. Override `LIBDIR`,
+`INCDIR`, `MULTIARCH` and `LOADER` for other glibc layouts.
+The linker selects default symbol versions from shared libraries and
+records the required versions in the output.
+
 ### Building x86-64 krnl with rivr
 
 From a fresh krnl checkout with this version of rivr at `./rivr`, run:
@@ -839,7 +862,10 @@ make -C rivr -j8 CXX=g++
 rivr/scripts/krnl-x86-64.sh -j8 all
 ```
 
-The first command bootstraps the host compiler. The script reuses
+The first command bootstraps the host compiler. With a rivr seed outside
+the build directory, it can instead be built from the rivr root with
+`make -j8 -f scripts/selfhost-linux.mk RIVR=/path/to/seed OUT=build/rivr`.
+The script reuses
 `rivr/build/rivr` if present, so rebuild it after changing rivr. Use a clean
 krnl build directory when switching compilers. The script passes make goals
 and variables through, so the same command accepts `SELFTEST=1` or `run`.

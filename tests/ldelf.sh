@@ -211,4 +211,26 @@ if [ "$(uname -sm)" = "Linux x86_64" ] && [ -x "$loader" ]; then
 		exit 1
 	fi
 fi
+# glibc's old realpath symbol rejects a null destination. The default
+# version allocates one, as required by rivr's source loader.
+libc=/lib/x86_64-linux-gnu/libc.so.6
+if [ "$(uname -sm)" = "Linux x86_64" ] && [ -x "$loader" ] && [ -r "$libc" ]; then
+	assemble versioned <<'ASM'
+.text
+.globl _start
+_start:
+  leaq path(%rip), %rdi
+  xorl %esi, %esi
+  call realpath@PLT
+  xorl %edi, %edi
+  testq %rax, %rax
+  sete %dil
+  movl $60, %eax
+  syscall
+.section .rodata
+path: .asciz "."
+ASM
+	link -pie --dynamic-linker="$loader" "$d/versioned.o" "$libc"
+	timeout 5 "$d/image"
+fi
 echo "ld: x86-64 ELF linking passed"

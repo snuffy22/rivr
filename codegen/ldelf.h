@@ -14,6 +14,7 @@ struct Symbol {
   Section* sec = nullptr;
   Symbol* def = nullptr;  // resolved definition or self for unresolved imports
   u64 value = 0, size = 0;
+  u16 version = 0;
   u8 bind = 0, type = 0, visibility = 0;
   bool absolute = false, common = false, imported = false;
   u32 dyn = 0, got = 0, plt = 0, tls = 0;
@@ -39,6 +40,7 @@ struct Section {
 struct Object {
   static constexpr bool relocatable = true;
   Name name, soname;
+  Vec<Name> versions;
   Vec<Section> sections;
   Vec<Symbol> symbols;
   bool archive = false, active = false, shared = false;

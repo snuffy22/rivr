@@ -74,7 +74,7 @@ void object(const ld::Reader& f, Object& o) {
     return svSub(str, 0, end);
   };
 
-  u32 symbols = 0, xindex = 0;
+  u32 symbols = 0, xindex = 0, versym = 0;
   o.sections.resize((u32)n);
   o.sections[0].discarded = true;
   for (u32 i = 1; i < n; i++) {
@@ -106,6 +106,26 @@ void object(const ld::Reader& f, Object& o) {
     s.discarded = o.shared || !(s.flags & SHF_ALLOC) || (s.flags & SHF_EXCLUDE) || s.type == SHT_NOTE || s.name == ".eh_frame" || svSub(s.name, 0, 6) == ".note.";
     if (!s.discarded && (s.flags & SHF_COMPRESSED))
       f.error("compressed ELF loadable section");
+    if (o.shared && s.type == 0x6fffffff)  // SHT_GNU_versym
+      versym = i;
+    if (o.shared && s.type == 0x6ffffffd) {  // SHT_GNU_verdef
+      for (u64 pos = 0;;) {
+        if (s.size - pos < 20)
+          f.error("truncated version definition");
+        const u8* p = s.data + pos;
+        u32 idx = half(p + 4), aux = word(p + 12), next = word(p + 16);
+        if (half(p) != 1 || idx >= 0x8000 || aux < 20 || aux > s.size - pos - 8)
+          f.error("invalid version definition");
+        if (idx >= o.versions.n)
+          o.versions.resize(idx + 1);
+        o.versions[idx] = string(word(header(i) + 40), word(p + aux));
+        if (!next)
+          break;
+        if (next < 20 || next > s.size - pos)
+          f.error("invalid version offset");
+        pos += next;
+      }
+    }
     if (o.shared && s.type == SHT_DYNAMIC) {
       u32 count = entries(i, DYN);
       for (u32 j = 0; j < count; j++) {
@@ -126,6 +146,8 @@ void object(const ld::Reader& f, Object& o) {
       f.error("invalid ELF symbol table");
     if (xindex && (word(header(xindex) + 40) != symbols || entries(xindex, 4) != count))
       f.error("invalid ELF extended section indices");
+    if (versym && (word(header(versym) + 40) != symbols || entries(versym, 2) != count))
+      f.error("invalid ELF symbol versions");
     o.symbols.resize(count);
     for (u32 j = 0; j < count; j++) {
       const u8* p = o.sections[symbols].data + (u64)j * SYM;
@@ -141,9 +163,20 @@ void object(const ld::Reader& f, Object& o) {
         if (wide(p) || s.value || s.size)
           f.error("invalid ELF null symbol");
         s.absolute = true;
-      } else if (o.shared)
+      } else if (o.shared) {
         s.imported = sec && s.bind && (s.visibility == 0 || s.visibility == 3);
-      else if (sec == SHN_ABS)
+        if (s.imported && versym) {
+          u16 id = half(o.sections[versym].data + 2ull * j);
+          // Unqualified references select only the default version.
+          if (!id || (id & 0x8000))
+            s.imported = false;
+          else if (id > 1) {
+            if (id >= o.versions.n || o.versions[id].empty())
+              f.error("missing symbol version definition");
+            s.version = id;
+          }
+        }
+      } else if (sec == SHN_ABS)
         s.absolute = true;
       else if (sec == SHN_COMMON) {
         if (!isPow2(s.value))
